@@ -1,0 +1,3 @@
+# Preserve LF line endings for LightGBM model files and shell scripts on Windows
+checkpoints/**/*.txt text eol=lf
+*.sh text eol=lf

@@ -1,0 +1,380 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{url}
+\usepackage{microtype}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,shapes.geometric}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.16}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\newcommand{\pct}{\%}
+\pgfplotsset{every axis/.append style={tick label style={font=\scriptsize},label style={font=\scriptsize},legend style={font=\scriptsize}}}
+
+\raggedbottom
+\begin{document}
+
+\title{Intelligent Email Triage: A Confidence-Routed, Human-in-the-Loop System for Classifying User-Reported Spam and Phishing}
+
+\author{\IEEEauthorblockN{Atharva Kulkarni}
+\IEEEauthorblockA{\textit{Vishwakarma Institute}\\\textit{of Technology}\\Pune, India\\\footnotesize atharva.kulkarni23@vit.edu}
+\and
+\IEEEauthorblockN{Darshan Atkari}
+\IEEEauthorblockA{\textit{Vishwakarma Institute}\\\textit{of Technology}\\Pune, India\\\footnotesize darshan.atkari23@vit.edu}
+\and
+\IEEEauthorblockN{Apoorva Kulkarni}
+\IEEEauthorblockA{\textit{Vishwakarma Institute}\\\textit{of Technology}\\Pune, India\\\footnotesize apoorva.kulkarni23@vit.edu}
+\and
+\IEEEauthorblockN{Arshal Agarwal}
+\IEEEauthorblockA{\textit{Vishwakarma Institute}\\\textit{of Technology}\\Pune, India\\\footnotesize arshal.agarwal23@vit.edu}}
+
+\maketitle
+
+\begin{abstract}
+Security operations centers (SOCs) receive large volumes of user-reported suspicious email that mixes harmless spam with genuine phishing. This paper presents Intelligent Email Triage, a conservative human-in-the-loop system that classifies each report as Spam or Phishing and routes any report it cannot decide with confidence to an analyst. Analyst Review is an inference-time routing state derived from a calibrated trust score, not a training class. The production model is a LightGBM classifier over TF-IDF text features and 19 engineered structural features. On a held-out test set of 3,189 emails it reaches 98.13\pct{} phishing recall and 97.68\pct{} accuracy, resolves 96.8\pct{} of reports automatically, and sends 3.2\pct{} to analysts. It outperforms a logistic-regression baseline and a RoBERTa hybrid trained in three configurations. Expected calibration error (ECE) is 0.4455 against a target of 0.05, which the project attributes to the high separability of its public-data corpus. The paper also describes a dataset audit that exposed leakage and distribution drift in the first corpus build, the system architecture, a feedback loop with a fast-path cache and human-gated retraining, and the limits of the evidence. All results are measured on public and synthetic data; a pilot on a live queue remains future work.
+\end{abstract}
+
+\begin{IEEEkeywords}
+phishing detection, spam filtering, email triage, security operations, gradient boosting, confidence calibration, human-in-the-loop
+\end{IEEEkeywords}
+
+%% ------------------------------------------------------------------
+\section{Introduction}
+SOC analysts receive large volumes of user-reported suspicious email every day. Users are not expected to distinguish spam from phishing, so every report lands in one analyst queue. Most of that queue is low-risk nuisance mail, and the few malicious messages are buried inside it.
+
+The project goal is to reduce analyst false-positive load by more than 50\pct{} while reaching more than 98\pct{} phishing recall, using an assistant that keeps humans in control of every uncertain case. Two costs pull in opposite directions: a missed phishing report is a security incident, and an unnecessary review is wasted analyst time. The design therefore treats phishing recall as the hard constraint and the review rate as the quantity to minimise. Further targets are calibration (ECE below 0.05), inline inference latency below 300\,ms, and an explanation attached to every decision.
+
+The contributions of this paper are:
+\begin{enumerate}
+\item a problem formulation that trains two classes and derives a third operational outcome, Analyst Review, from calibrated confidence (Section~\ref{sec:formulation});
+\item an audited corpus construction and an account of the leakage and drift problems the audit found (Section~\ref{sec:data});
+\item a model-agnostic architecture with a trust-score router, security overrides and a feedback loop (Section~\ref{sec:arch});
+\item an empirical comparison of logistic regression, LightGBM and a RoBERTa hybrid, including calibration and threshold analysis (Section~\ref{sec:results});
+\item an explicit statement of what the evidence does and does not support (Section~\ref{sec:limits}).
+\end{enumerate}
+
+%% ------------------------------------------------------------------
+\section{Problem Formulation}\label{sec:formulation}
+The system input is not the whole enterprise mail stream. It is mail that users already judged suspicious enough to report. The question is therefore ``which of these reports are nuisance and which are malicious?'', not ``is this email legitimate?''.
+
+Two broader formulations were evaluated and rejected. A four-way scheme (Spam, Junk, Phishing, Analyst Review) has no stable boundary between Spam and Junk: reviewers disagree on the same email, producing label noise and an unstable decision surface, with little operational benefit. A five-way scheme with a Legitimate class needs realistic benign-but-suspicious mail (vendor invoices, password resets, security alerts) that public datasets barely contain, and the system does not need to recognise normal mail. The adopted formulation is binary classification (Spam, Phishing) with confidence-based escalation to Analyst Review.
+
+Analyst Review is deliberately not a class. It expresses uncertainty rather than a kind of email, has no natural labels, and training it on constructed labels would add noise and degrade calibration. The classifier is also deterministic and local, with no large language model in the decision path. This removes prompt-injection risk from hostile email content and keeps verdicts reproducible.
+
+%% ------------------------------------------------------------------
+\section{Data}\label{sec:data}
+\subsection{Sources and Construction}
+No single public dataset provides modern phishing content, realistic spam, enterprise metadata and consistent formatting. The corpus is therefore built from real public datasets, deterministic structural enrichment, and controlled synthetic augmentation capped at 25\pct{} (Table~\ref{tab:sources}). Each source passes through an adapter into one canonical schema before sender, URL, attachment, text-statistic and brand features are derived.
+
+\begin{table}[t]
+\caption{Data sources}\label{tab:sources}
+\centering\footnotesize
+\begin{tabular}{@{}p{1.55in}p{0.55in}p{1.1in}@{}}
+\toprule
+Source & Class & Role\\
+\midrule
+SpamAssassin \cite{spamassassin}, TREC \cite{trec}, Enron \cite{enron}, Ling & Spam & Real bulk and unsolicited mail\\
+Nazario \cite{nazario}, CEAS, Nigerian fraud & Phishing & Authentic phishing and fraud text\\
+PhishTank \cite{phishtank}, OpenPhish \cite{openphish} & Phishing & Verified URLs for infrastructure realism\\
+Synthetic ($\le$25\pct{}) & Both & Modern scenarios: Microsoft 365, payroll and invoice fraud, MFA reset\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Training begins only when quality gates pass: at least 5,000 spam and 6,000 phishing samples, 300 or more unique phishing campaigns, a synthetic ratio of 25\pct{} or less, a deduplicated corpus with stable labels, and structural features available for most samples.
+
+\subsection{Audit and Rebuild}
+The first build held 22,000 emails (15,399 train, 3,299 validation, 3,302 test). A dedicated audit found problems that would have distorted evaluation (Table~\ref{tab:audit}). Several were rated critical.
+
+\begin{table*}[t]
+\caption{Findings of the dataset audit on the first corpus build}\label{tab:audit}
+\centering\footnotesize
+\begin{tabular}{@{}p{1.3in}p{2.6in}p{1.5in}p{1.4in}@{}}
+\toprule
+Finding & Evidence & Consequence & Fix\\
+\midrule
+Cross-split text overlap & 10 (train--val), 11 (train--test) and 15 (val--test) identical normalised bodies & Test emails seen in training & Hash-based deduplication\\
+Synthetic data in evaluation & 90 augmented emails in validation, 92 in test & Inflated scores & Remove from evaluation splits\\
+Source leakage & Train used 10 sources, validation 3, test 4 & Model can learn provenance & Drop \texttt{source}, re-split\\
+Distribution drift & Fig.~\ref{fig:drift}; empty subjects 4.5\pct{} of train, 52\pct{} of validation and test & Training does not describe evaluation & Rebuild after cleanup\\
+Near-empty fields & \texttt{attachment\_type} set on 17 train rows and none elsewhere; \texttt{subtype}, \texttt{era\_bucket} sparse & No signal, leakage risk & Drop three columns\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[xbar,bar shift=0pt,width=0.8\columnwidth,height=5.2cm,bar width=7pt,xmin=0,xmax=125,xtick={0,25,50,75,100},
+ symbolic y coords={URL count,URL entropy,Body length,Uppercase ratio,Punct. density,Subject length},ytick=data,y dir=reverse,
+ xlabel={Test mean as percent of training mean},xmajorgrids,grid style={gray!25},
+ nodes near coords,nodes near coords style={font=\scriptsize,/pgf/number format/.cd,fixed,precision=0,zerofill=false,fixed zerofill=false},enlarge y limits=0.1]
+\addplot[fill=gray!55] coordinates {(1.2,URL count) (10.5,URL entropy) (34.2,Body length) (34.4,Uppercase ratio) (43.1,Punct. density) (51.4,Subject length)};
+\draw[dashed] (rel axis cs:0.8,0) -- (rel axis cs:0.8,1);
+\end{axis}
+\end{tikzpicture}
+\caption{Distribution drift in the first corpus build: mean feature value in the test split as a percentage of the training mean (dashed line = 100\pct).}\label{fig:drift}
+\end{figure}
+
+The corpus was rebuilt after cross-split deduplication, removal of augmented samples from evaluation data, and removal of provenance columns. The final dataset has 21,860 emails: 15,483 train (55.4\pct{} phishing), 3,188 validation (53.6\pct{}) and 3,189 test (53.6\pct{}). All results in this paper use the rebuilt corpus.
+
+%% ------------------------------------------------------------------
+\section{Feature Engineering}
+Each email yields two views: its text, and a vector of deterministic signals chosen to match how analysts reason (Table~\ref{tab:features}). Text is represented by TF-IDF \cite{tfidf} over subject and body (bigrams, sublinear term frequency), joined with a separator token. Typosquatting is detected by edit distance of two or less against known brand domains after Unicode normalisation.
+
+\begin{table}[t]
+\caption{Structural signal groups}\label{tab:features}
+\centering\footnotesize
+\begin{tabular}{@{}p{0.75in}p{1.5in}p{0.95in}@{}}
+\toprule
+Group & Features & Catches\\
+\midrule
+Sender & display/From and reply-to mismatch, free-email sender & Impersonation\\
+URL & count, domains, shortener, suspicious TLD, IP host, entropy, typosquatting & Phishing infrastructure\\
+Attachment & presence, archive, executable, macro & Malware delivery\\
+Text stats & lengths, uppercase, digit, punctuation, link density & Bulk-mail style\\
+Brand & brand mention, sender-brand mismatch & Brand abuse\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The training data supports 19 structured features. The executable and macro flags are always false in the corpus and were dropped, and most header-derived booleans are true in only 0.1\pct{} to 0.2\pct{} of rows. SHAP analysis \cite{shap} shows that body length, URL entropy and URL count dominate the structured signals and that TF-IDF carries most of the predictive signal. The production feature pipeline still extracts the full set for every email, so client data with richer headers can be used without code changes.
+
+%% ------------------------------------------------------------------
+\section{System Architecture and Confidence Routing}\label{sec:arch}
+\subsection{Architecture}
+The system is built around the rule that the model is a plugin (Fig.~\ref{fig:arch}). An email parser extracts subject, body, headers, URLs and attachments; a feature extractor computes the full signal set; and a model adapter returns the spam probability, the phishing probability and feature attributions. A confidence router turns these into one of three outcomes. Every component reaches the model only through a single \texttt{ModelAdapter} interface, and the active model is named in a manifest file, so switching between LightGBM and the transformer is a configuration change. The service is a FastAPI application in a Docker container that keeps client data on client infrastructure.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[node distance=7mm and 8mm,
+ b/.style={draw,rounded corners=2pt,minimum width=26mm,minimum height=9mm,align=center,font=\footnotesize},
+ a/.style={-{Stealth[length=2mm]},thick}]
+\node[b] (e) {Reported email\\(.eml or JSON)};
+\node[b,right=of e] (p) {Email parser};
+\node[b,right=of p] (f) {Feature extractor\\(TF-IDF + 19 signals)};
+\node[b,right=of f] (m) {Model adapter\\(LightGBM or RoBERTa)};
+\node[b,right=of m,fill=gray!20] (r) {Confidence router\\(trust score, overrides)};
+\node[b,below=11mm of r] (rev) {Analyst Review};
+\node[b,left=of rev] (ph) {Phishing\\(escalate)};
+\node[b,left=of ph] (sp) {Spam\\(auto-suppress)};
+\node[b,below=of rev] (fs) {Feedback store};
+\node[b,left=of fs] (rt) {Retraining\\(human-gated)};
+\node[b,left=of rt] (nm) {New model version\\(swap by manifest)};
+\draw[a] (e)--(p); \draw[a] (p)--(f); \draw[a] (f)--(m); \draw[a] (m)--(r);
+\draw[a] (r)--(rev);
+\draw[a] (r.south west)++(3mm,0)--++(0,-3mm)-|(ph.north);
+\draw[a] (r.south west)++(3mm,0)--++(0,-3mm)-|(sp.north);
+\draw[a] (rev)--node[right,font=\scriptsize]{POST /feedback}(fs);
+\draw[a] (fs)--(rt); \draw[a] (rt)--(nm);
+\end{tikzpicture}}
+\caption{Inference and feedback pipeline. A retrained model is promoted through the manifest, with no code change.}\label{fig:arch}
+\end{figure*}
+
+\subsection{Trust Score and Routing}
+The model outputs two probabilities, calibrated by temperature scaling \cite{guo}. A single maximum probability is not enough, because 0.53 against 0.47 is nearly split whatever the top value. The trust score therefore combines the top probability with the margin between the two classes:
+\begin{equation}
+\mathrm{trust}=100\left(0.6\,p_{\max}+0.4\,(p_{\max}-p_{\min})\right).
+\label{eq:trust}
+\end{equation}
+Routing then applies (Fig.~\ref{fig:route}): a security override first, a business email compromise (BEC) rule second, and the trust bands last. The override escalates immediately as Phishing when the phishing probability exceeds 0.70 and any high-weight signal is present: a credential request, a lookalike domain, an IP-literal URL host, or an executable or macro attachment from an unknown sender. A BEC pattern, meaning executive impersonation with a financial request and no links or attachments, always goes to review. Otherwise a score above 90 is classified automatically, 75 to 90 is classified with a monitoring flag, 55 to 75 goes to Analyst Review, and below 55 goes to priority review.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[node distance=7mm and 9mm,
+ b/.style={draw,rounded corners=2pt,minimum width=27mm,minimum height=9mm,align=center,font=\footnotesize},
+ a/.style={-{Stealth[length=2mm]},thick}]
+\node[b] (p) {Calibrated\\probabilities};
+\node[b,right=of p] (t) {Trust score\\Eq.~(\ref{eq:trust})};
+\node[b,right=of t,fill=gray!20] (o) {Security override?\\$p_{\mathrm{ph}}>0.70$ + strong signal};
+\node[b,right=of o] (esc) {Escalate as Phishing};
+\node[b,below=of o] (bec) {BEC pattern?};
+\node[b,right=of bec] (rv) {Analyst Review};
+\node[b,below=11mm of bec,xshift=-60mm] (b1) {Trust $>90$\\auto-classify};
+\node[b,right=of b1] (b2) {Trust 75--90\\auto, monitored};
+\node[b,right=of b2] (b3) {Trust 55--75\\Analyst Review};
+\node[b,right=of b3] (b4) {Trust $<55$\\priority review};
+\draw[a] (p)--(t); \draw[a] (t)--(o);
+\draw[a] (o)--node[above,font=\scriptsize]{yes}(esc);
+\draw[a] (o)--node[right,font=\scriptsize]{no}(bec);
+\draw[a] (bec)--node[above,font=\scriptsize]{yes}(rv);
+\coordinate (bus) at ($(bec.south)+(0,-5mm)$);
+\draw (bec.south)--node[right,font=\scriptsize]{no}(bus);
+\draw (b1.north|-bus)--(b4.north|-bus);
+\foreach \x in {b1,b2,b3,b4} \draw[a] (\x.north|-bus)--(\x.north);
+\end{tikzpicture}}
+\caption{Routing logic. The override and BEC rules act before the trust-score bands because the score measures model certainty, not email danger.}\label{fig:route}
+\end{figure*}
+
+%% ------------------------------------------------------------------
+\section{Models and Training}
+Three model families were trained on identical splits. Logistic regression used TF-IDF with 50,000 features plus 19 scaled structured features (matrix $15{,}483\times50{,}019$), the SAGA solver, $C=1.0$, and Platt scaling \cite{platt}. LightGBM \cite{lgbm} used TF-IDF with 30,000 features plus 19 structured features (matrix $15{,}483\times30{,}019$), 63 leaves, learning rate 0.05, feature and bagging fractions of 0.8, L1 and L2 regularisation of 0.1, and early stopping that ended training at round 224 of 1,000. The transformer hybrid concatenated the 768-dimensional [CLS] embedding of RoBERTa-base \cite{roberta} (125M parameters) with a 64-dimensional MLP encoding of the structured features, fused to 832 dimensions with a 256-unit head.
+
+The transformer was run three times because its purpose was to fix calibration: baseline (3 epochs, learning rate $2\times10^{-5}$), label smoothing \cite{labelsmooth} with mixup \cite{mixup}, and label smoothing alone. Mixup destabilised training, with loss oscillating about threefold between epochs. The go/no-go criteria were ECE below 0.10 and phishing recall of at least 98.5\pct{}; all three runs failed both. The corpus of 15,483 training emails is small for a 125M-parameter model, and because spam and phishing differ strongly in vocabulary, word counting already captures most of the signal.
+
+%% ------------------------------------------------------------------
+\section{Results}\label{sec:results}
+All figures are measured on the held-out test set of 3,189 emails (1,708 phishing).
+
+\subsection{Model Comparison}
+LightGBM is the best model on every classification metric and the only one above the 98\pct{} recall target (Fig.~\ref{fig:models}, Table~\ref{tab:metrics}). Moving from logistic regression to LightGBM lifts phishing recall by about 3.7 points and cuts the Brier score \cite{brier} by about two thirds. Validation and test results are nearly identical, so the model is not overfitted to the validation set.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.8\columnwidth,height=4.8cm,xmin=92,xmax=100,symbolic y coords={LightGBM,RoBERTa-1,RoBERTa-3,RoBERTa-2,LogReg},ytick=data,y dir=reverse,
+ xlabel={Percent},xmajorgrids,grid style={gray!25},legend style={at={(0.5,1.06)},anchor=south,legend columns=3,font=\tiny,/tikz/every even column/.append style={column sep=3pt}}]
+\addplot[only marks,mark=*,mark size=2pt,black] coordinates {(98.13,LightGBM) (97.01,RoBERTa-1) (96.19,RoBERTa-3) (96.66,RoBERTa-2) (94.38,LogReg)};
+\addplot[only marks,mark=square*,mark size=2pt,gray] coordinates {(97.68,LightGBM) (94.86,RoBERTa-1) (94.32,RoBERTa-3) (92.69,RoBERTa-2) (93.51,LogReg)};
+\addplot[dashed,black,no markers] coordinates {(98,LightGBM) (98,LogReg)};
+\legend{Phishing recall,Accuracy,98\pct{} target}
+\end{axis}
+\end{tikzpicture}
+\caption{Phishing recall and accuracy by model on the test set. RoBERTa-1 to -3 are the three transformer runs.}\label{fig:models}
+\end{figure}
+
+\begin{table}[t]
+\caption{Test-set metrics for the three model families}\label{tab:metrics}
+\centering\footnotesize
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Metric & LogReg & LightGBM & RoBERTa (best)\\
+\midrule
+Phishing precision (\pct{}) & 93.56 & 97.56 & 93.62\\
+ROC-AUC & 0.9720 & 0.9959 & 0.9682\\
+PR-AUC & 0.9687 & 0.9959 & 0.9642\\
+Brier score & 0.0553 & 0.0191 & 0.0452\\
+ECE & 0.4043 & 0.4455 & 0.3889\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Routing Performance}
+Routing is where the system earns its value (Fig.~\ref{fig:bands}). Of 3,189 reports, 3,087 (96.8\pct{}) fall above trust 75 and are resolved without an analyst, with 98.92\pct{} phishing recall in that group. Recall is lower in the two review bands (75.00\pct{} and 63.16\pct{}) because those bands hold the genuinely ambiguous emails, which is the intended behaviour: the least certain cases reach a human. Only 3.2\pct{} of reports (102 emails) need that attention. The logistic-regression baseline auto-classified only 82.8\pct{}, leaving analysts about five times as many reviews. A first LightGBM run with Platt scaling auto-classified 98.8\pct{} at 98.29\pct{} recall; temperature scaling traded about two points of automation for higher recall inside the automated group.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[xbar,bar shift=0pt,width=0.8\columnwidth,height=4.8cm,bar width=9pt,xmin=0,xmax=145,xtick={0,25,50,75,100},
+ symbolic y coords={b1,b2,b3,b4},ytick=data,yticklabels={Trust $>$90,Trust 75--90,Trust 55--75,Trust $<$55},y dir=reverse,
+ xlabel={Phishing recall in band (percent)},xmajorgrids,grid style={gray!25},enlarge y limits=0.15,
+ nodes near coords={\pgfplotspointmeta},point meta=explicit symbolic,nodes near coords style={font=\scriptsize,anchor=west},
+ legend style={at={(0.5,1.06)},anchor=south,legend columns=2,font=\tiny}]
+\addplot[fill=gray!45] coordinates {(99.19,b1) [99.19 {(93.1\pct{})}] (92.31,b2) [92.31 {(3.7\pct{})}]};
+\addplot[fill=black!75] coordinates {(75.0,b3) [75.00 {(1.7\pct{})}] (63.16,b4) [63.16 {(1.5\pct{})}]};
+\legend{Resolved automatically,Sent to analysts}
+\end{axis}
+\end{tikzpicture}
+\caption{Phishing recall by trust band. Labels give recall and, in brackets, the share of all test reports in the band (1.7 and 1.5 percent for the two review bands).}\label{fig:bands}
+\end{figure}
+
+\subsection{Threshold Sweep}
+The classification threshold was swept from 0.05 to 0.95 (Fig.~\ref{fig:sweep}). The default of 0.50 maximises phishing F1 (0.9784) while keeping recall at 98.13\pct{}. Lowering the threshold buys recall (99.53\pct{} at 0.05) at the cost of spam precision, and raising it above 0.60 breaks the recall target. Recall stays high across a wide range because the classes are so cleanly separable, which is also behind the calibration result below.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.8\columnwidth,height=5.4cm,xmin=0,xmax=1,ymin=90,ymax=100,xlabel={Classification threshold},ylabel={Percent},grid=major,grid style={gray!25},
+ legend style={at={(0.5,1.06)},anchor=south,legend columns=3,font=\tiny,/tikz/every even column/.append style={column sep=3pt}}]
+\addplot[black,mark=*,mark size=1.5pt] coordinates {(0.05,99.53)(0.1,99.18)(0.2,98.89)(0.3,98.59)(0.4,98.24)(0.5,98.13)(0.6,97.83)(0.7,97.37)(0.8,96.43)(0.9,94.5)(0.95,91.39)};
+\addplot[gray,mark=square*,mark size=1.5pt] coordinates {(0.05,99.41)(0.1,98.99)(0.2,98.67)(0.3,98.34)(0.4,97.95)(0.5,97.82)(0.6,97.5)(0.7,96.99)(0.8,95.98)(0.9,93.95)(0.95,90.91)};
+\addplot[black,dashed,mark=triangle*,mark size=1.5pt] coordinates {(0.05,95.99)(0.1,96.69)(0.2,97.29)(0.3,97.48)(0.4,97.76)(0.5,97.84)(0.6,97.75)(0.7,97.77)(0.8,97.46)(0.9,96.59)(0.95,95.18)};
+\addplot[dotted,black,no markers,forget plot] coordinates {(0,98)(1,98)};
+\legend{Phishing recall,Spam precision,Phishing F1}
+\end{axis}
+\end{tikzpicture}
+\caption{Threshold sweep on the test set with temperature-scaled probabilities. The dotted line is the 98\pct{} recall target.}\label{fig:sweep}
+\end{figure}
+
+\subsection{Calibration}
+The production model's ECE \cite{ece} is 0.4455 against a target below 0.05, and the target is not met by any model or technique tried (Fig.~\ref{fig:ece}). Temperature scaling (fitted $T=1.1394$) is marginally better than Platt scaling (a = 8.7819, b = $-4.5789$) on ECE (0.4455 against 0.4470) and Brier score (0.0191 against 0.0207). A temperature close to 1.0 means the raw probabilities needed little adjustment: they already cluster near 0 and 1.
+
+The project's reading is that this is a property of the dataset, not of one model. Spam and phishing use sufficiently different language that every model becomes confident, whether a linear model, boosted trees, or a transformer with label smoothing and mixup, and post-hoc scaling cannot redistribute probabilities that are already extreme. In practice routing is driven by the ordering of trust scores, which is strong, so the score should be presented to analysts as a confidence ranking and not as a literal probability. The documented plan is to collect ambiguous analyst-reviewed emails in production and retrain with label smoothing on a larger and more varied corpus.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[xbar,bar shift=0pt,width=0.8\columnwidth,height=5cm,bar width=8pt,xmin=0,xmax=0.55,xtick={0,0.1,0.2,0.3,0.4,0.5},
+ symbolic y coords={LGBM-T,LGBM-P,LogReg,RoBERTa-1,RoBERTa-3,RoBERTa-2},ytick=data,y dir=reverse,xlabel={ECE (lower is better)},xmajorgrids,grid style={gray!25},enlarge y limits=0.1,
+ nodes near coords,nodes near coords style={font=\scriptsize,/pgf/number format/.cd,fixed,precision=4}]
+\addplot[fill=gray!55] coordinates {(0.4455,LGBM-T) (0.4470,LGBM-P) (0.4043,LogReg) (0.4047,RoBERTa-1) (0.3993,RoBERTa-3) (0.3889,RoBERTa-2)};
+\draw[dashed] (rel axis cs:0.0909,0) -- (rel axis cs:0.0909,1);
+\end{axis}
+\end{tikzpicture}
+\caption{ECE by model. LGBM-T is the production model (temperature scaling), LGBM-P and LogReg use Platt scaling. The dashed line marks the 0.05 target.}\label{fig:ece}
+\end{figure}
+
+%% ------------------------------------------------------------------
+\section{Explainability and Operations}
+\subsection{Explainability}
+Every decision carries an explanation of why this class and why this confidence. Tier-1 explanations are inline: a deterministic rule summariser maps extracted signals to fixed sentence templates (for example, ``Credential request language detected'' or ``Reply-to mismatch detected''), and TreeSHAP \cite{shap} supplies feature contributions for the tree model. Tier-2 explanations are asynchronous: integrated gradients \cite{ig} on the transformer, mapped to phrases and delivered after routing. Because the summariser is deterministic, explanations are auditable and reproducible across model versions. For an Analyst Review result the response also carries the class the model leaned towards.
+
+\subsection{Feedback Loop}
+Analyst-reviewed emails are the most valuable data the system produces, so verdicts are stored durably and feed retraining. Batch retraining leaves a vulnerability window in which an active campaign keeps reaching the queue after an analyst has confirmed it. A fast-path cache closes it: a confirmed verdict stores signatures of the email (a 64-bit SimHash \cite{simhash} of the body, canonical URL hosts and paths, and sender domain with a normalised subject), and a new report that matches a recent verdict inherits it before any model runs. Campaign clustering groups near-identical reports into one card so that a single bulk verdict resolves all of them. A semantic nearest-neighbour memory for paraphrased campaigns is designed but not confirmed as built.
+
+Retraining is deliberately human-gated. Automated retraining on feedback would open a data-poisoning path that is unacceptable in a security system, so a new model must meet a recall gate of 0.98 and match the previous model on the held-out set before promotion. The design review set operational targets of 75\pct{} to 85\pct{} queue deflection, a 15:1 to 30:1 campaign compression ratio, and remediation within 60 seconds. These are targets, not measured results.
+
+\subsection{Scaling}
+Version 1 targets one SOC team handling hundreds to low thousands of reports a day, as a single container with synchronous inference. Known limits are synchronous transformer inference above about 50 concurrent requests (fix: dynamic batching), SQLite write contention above about 100 concurrent analysts (fix: Postgres with the same schema), retraining above about 500,000 examples (fix: GPU training), and single-container availability (fix: Kubernetes). None requires architectural change.
+
+%% ------------------------------------------------------------------
+\section{Limitations and Threats to Validity}\label{sec:limits}
+Every result is conditional on a corpus built from public and synthetic data. The main limits are as follows.
+
+\textit{Public corpora are dated.} SpamAssassin, Nazario, Enron and TREC predate current techniques, and modern scenarios come largely from synthetic generation. \textit{Header signals are nearly empty.} Sender and attachment signals that matter in real phishing were barely exercised in training, so the model leans on text and its strength on infrastructure signals is untested. \textit{Authentication and reputation are excluded.} SPF, DKIM, DMARC, domain age and sender history are not in public data and were not evaluated. \textit{The classes are unusually separable}, so a real queue with gray-area mail will be harder. \textit{BEC coverage is thin}, which is why BEC is routed to review by rule. \textit{There is no benign class.} Corporate telemetry suggests 35\pct{} to 50\pct{} of employee reports are legitimate, and the planned mitigations (an authentication gate, threat-absent routing, analyst-seeded benign campaigns) are designed but not evaluated. \textit{Campaign-level leakage is not separately measured.} The reports confirm zero exact text overlap across splits but give no near-duplicate check.
+
+Table~\ref{tab:risks} lists the principal risks. Recall headroom is small: with 1,708 phishing emails, 98.13\pct{} recall corresponds to about 32 misses, and two or three additional misses would put the point estimate below 98\pct. The claim that the target is met is a statement about this test set, not a guarantee. The 300\,ms latency target was not benchmarked in the project reports.
+
+\begin{table*}[t]
+\caption{Principal risks and mitigations}\label{tab:risks}
+\centering\footnotesize
+\begin{tabular}{@{}p{1.9in}p{2.3in}p{2.7in}@{}}
+\toprule
+Risk & Effect & Mitigation\\
+\midrule
+Test data is public and synthetic & Live accuracy and recall may be lower & Shadow pilot on real reports; conservative review thresholds\\
+ECE 0.4455 against 0.05 target & Scores rank well but are not probabilities & Present as ranking; retrain on ambiguous analyst cases\\
+Small recall headroom & Normal variation could breach 98\pct{} & Continuous tracking; 0.98 gate on retrain; override and BEC rules\\
+Attack drift and adaptation & Corpus ages; attackers avoid known signals & Fast-path cache; drift detector; review of low-confidence cases\\
+Poisoning through feedback & Bad verdicts corrupt future models & Human approval, audit log, holdout validation\\
+Benign user reports & Wasted analyst time & Planned authentication gate and threat-absent routing\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+%% ------------------------------------------------------------------
+\section{Conclusion and Future Work}
+Framing the problem as two classes plus confidence-based escalation produced a system that meets its recall target on the project's test set (98.13\pct{} against 98\pct) while sending only 3.2\pct{} of reports to analysts. LightGBM was the right model for this data: it beat a logistic-regression baseline by 3.7 points of recall and a RoBERTa hybrid in three configurations, at a fraction of the cost. The larger contribution is the design: the model sits behind a stable interface, uncertainty is an explicit routing state with security overrides, and analyst verdicts return through a fast path, clustering and a human-gated retraining pipeline.
+
+The open items are clear. Calibration is far from target at an ECE of 0.4455, the evidence comes from public and synthetic data, and latency and live-queue performance are unmeasured. Future work, in order, is a shadow pilot on real reports, an end-to-end latency benchmark, calibration improvement from analyst-reviewed ambiguous cases, an authentication gate for benign reports, completion of campaign handling, and a broader corpus with more recent phishing and BEC, after which the transformer is worth revisiting.
+
+\begin{thebibliography}{99}
+\bibitem{lgbm} G. Ke \textit{et al.}, ``LightGBM: A highly efficient gradient boosting decision tree,'' in \textit{Proc. Adv. Neural Inf. Process. Syst. (NIPS)}, 2017, pp. 3146--3154.
+\bibitem{roberta} Y. Liu \textit{et al.}, ``RoBERTa: A robustly optimized BERT pretraining approach,'' arXiv:1907.11692, 2019.
+\bibitem{shap} S. M. Lundberg and S.-I. Lee, ``A unified approach to interpreting model predictions,'' in \textit{Proc. Adv. Neural Inf. Process. Syst. (NIPS)}, 2017, pp. 4765--4774.
+\bibitem{platt} J. Platt, ``Probabilistic outputs for support vector machines and comparisons to regularized likelihood methods,'' in \textit{Advances in Large Margin Classifiers}. Cambridge, MA, USA: MIT Press, 1999, pp. 61--74.
+\bibitem{guo} C. Guo, G. Pleiss, Y. Sun, and K. Q. Weinberger, ``On calibration of modern neural networks,'' in \textit{Proc. Int. Conf. Mach. Learn. (ICML)}, 2017, pp. 1321--1330.
+\bibitem{ece} M. P. Naeini, G. F. Cooper, and M. Hauskrecht, ``Obtaining well calibrated probabilities using Bayesian binning,'' in \textit{Proc. AAAI Conf. Artif. Intell.}, 2015, pp. 2901--2907.
+\bibitem{brier} G. W. Brier, ``Verification of forecasts expressed in terms of probability,'' \textit{Mon. Weather Rev.}, vol. 78, no. 1, pp. 1--3, 1950.
+\bibitem{tfidf} G. Salton and C. Buckley, ``Term-weighting approaches in automatic text retrieval,'' \textit{Inf. Process. Manage.}, vol. 24, no. 5, pp. 513--523, 1988.
+\bibitem{simhash} M. S. Charikar, ``Similarity estimation techniques from rounding algorithms,'' in \textit{Proc. ACM Symp. Theory Comput. (STOC)}, 2002, pp. 380--388.
+\bibitem{labelsmooth} C. Szegedy, V. Vanhoucke, S. Ioffe, J. Shlens, and Z. Wojna, ``Rethinking the Inception architecture for computer vision,'' in \textit{Proc. IEEE Conf. Comput. Vis. Pattern Recognit. (CVPR)}, 2016, pp. 2818--2826.
+\bibitem{mixup} H. Zhang, M. Cisse, Y. N. Dauphin, and D. Lopez-Paz, ``mixup: Beyond empirical risk minimization,'' in \textit{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2018.
+\bibitem{ig} M. Sundararajan, A. Taly, and Q. Yan, ``Axiomatic attribution for deep networks,'' in \textit{Proc. Int. Conf. Mach. Learn. (ICML)}, 2017, pp. 3319--3328.
+\bibitem{enron} B. Klimt and Y. Yang, ``The Enron corpus: A new dataset for email classification research,'' in \textit{Proc. Eur. Conf. Mach. Learn. (ECML)}, 2004, pp. 217--226.
+\bibitem{trec} G. V. Cormack and T. R. Lynam, ``TREC 2005 spam track overview,'' in \textit{Proc. Text Retrieval Conf. (TREC)}, 2005.
+\bibitem{spamassassin} Apache SpamAssassin, ``SpamAssassin public corpus.'' [Online]. Available: https://spamassassin.apache.org/old/publiccorpus/
+\bibitem{nazario} J. Nazario, ``Phishing corpus.'' [Online]. Available: https://monkey.org/\textasciitilde jose/phishing/
+\bibitem{phishtank} PhishTank, ``PhishTank: Join the fight against phishing.'' [Online]. Available: https://phishtank.org
+\bibitem{openphish} OpenPhish, ``OpenPhish phishing intelligence.'' [Online]. Available: https://openphish.com
+\end{thebibliography}
+
+\end{document}
